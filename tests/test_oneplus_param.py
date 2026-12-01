@@ -77,6 +77,12 @@ class ParamWriteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires a serial number"):
             op.paramtools("1", None)
 
+    def test_serial_is_limited_to_unsigned_32_bit_range(self):
+        for serial in (-1, 0x100000000):
+            with self.subTest(serial=serial):
+                with self.assertRaisesRegex(ValueError, "unsigned 32-bit range"):
+                    op.paramtools(0, serial, project="20854")
+
     def test_project_20854_selects_keys_by_record_version(self):
         serial = 0x0489991E
         tool = op.paramtools(0, serial, project="20854")
@@ -103,10 +109,47 @@ class ParamWriteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported PARAM crypto version"):
             tool.key_for_record(3)
 
+    def test_project_20854_rejects_unsupported_header_version(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        record = tool.encryptsid(bytes(0xB80), 2, 1, 1)
+
+        with self.assertRaisesRegex(ValueError, "unsupported PARAM header version"):
+            tool.decryptsid_metadata(record)
+
+    def test_project_20854_rejects_unsupported_record_crypto_version(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        record = bytearray(tool.encryptsid(bytes(0xB80), 1, 1, 1))
+        record[5] = 3
+
+        with self.assertRaisesRegex(ValueError, "unsupported PARAM crypto version"):
+            tool.decryptsid_metadata(record)
+
+    def test_project_20854_rejects_nonzero_decrypted_marker(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        record = bytearray(tool.encryptsid(bytes(0xB80), 1, 1, 1))
+        aes = op.cryptutils().aes()
+        hashes = op.cryptutils().hash()
+        ciphertext = record[0x400:0x1000]
+        plaintext = bytearray(aes.aes_cbc(tool.key_for_record(1), tool.aes_iv, ciphertext))
+        plaintext[0x10] = 1
+        ciphertext = aes.aes_cbc(tool.key_for_record(1), tool.aes_iv, plaintext, False)
+        record[0x80:0x90] = hashes.md5(ciphertext)
+        record[0x400:0x1000] = ciphertext
+
+        with self.assertRaisesRegex(ValueError, "decrypted marker is not zero"):
+            tool.decryptsid_metadata(record)
+
+    def test_project_20854_requires_exact_param_image_size(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        for size in (op.PROJECT_20854_PARAM_SIZE - 1, op.PROJECT_20854_PARAM_SIZE + 1):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, "must be 0x800000 bytes"):
+                    tool.verify_encrypted_pair(bytes(size), 0x12C)
+
     def test_encrypted_parser_visits_primary_and_backup_records(self):
         tool = op.paramtools(0, 0x0489991E, project="20854")
         with patch.object(tool, "parse_encrypted") as parse:
-            tool.parse_encrypted_fields(bytes(0x100000))
+            tool.parse_encrypted_fields(bytes(op.PROJECT_20854_PARAM_SIZE))
 
         self.assertEqual(
             [call.args[1] for call in parse.call_args_list],
@@ -161,7 +204,7 @@ class ParamWriteTests(unittest.TestCase):
         tool = op.paramtools(0, 0x0489991E, project="20854")
         primary_sid = 0x12C
         backup_sid = primary_sid + 0x200
-        data = bytearray((backup_sid * 0x400) + 0x1000)
+        data = bytearray(op.PROJECT_20854_PARAM_SIZE)
         record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
         data[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
         data[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
@@ -198,7 +241,7 @@ class ParamWriteTests(unittest.TestCase):
         tool = op.paramtools(0, 0x0489991E, project="20854")
         primary_sid = 0x12C
         backup_sid = primary_sid + 0x200
-        data = bytearray((backup_sid * 0x400) + 0x1000)
+        data = bytearray(op.PROJECT_20854_PARAM_SIZE)
         record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
         primary_start = primary_sid * 0x400
         backup_start = backup_sid * 0x400
@@ -223,7 +266,7 @@ class ParamWriteTests(unittest.TestCase):
         tool = op.paramtools(0, 0x0489991E, project="20854")
         primary_sid = 0x12C
         backup_sid = primary_sid + 0x200
-        data = bytearray((backup_sid * 0x400) + 0x1000)
+        data = bytearray(op.PROJECT_20854_PARAM_SIZE)
         record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
         data[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
         data[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
@@ -282,7 +325,7 @@ class ParamWriteTests(unittest.TestCase):
         tool = op.paramtools(0, 0x0489991E, project="20854")
         primary_sid = 0x12C
         backup_sid = primary_sid + 0x200
-        original = bytearray((backup_sid * 0x400) + 0x1000)
+        original = bytearray(op.PROJECT_20854_PARAM_SIZE)
         record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
         original[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
         original[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
@@ -337,7 +380,7 @@ class ParamWriteTests(unittest.TestCase):
         tool = op.paramtools(0, 0x0489991E, project="20854")
         primary_sid = 0x12C
         backup_sid = primary_sid + 0x200
-        original = bytearray((backup_sid * 0x400) + 0x1000)
+        original = bytearray(op.PROJECT_20854_PARAM_SIZE)
         record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
         original[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
         original[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record

@@ -27,6 +27,7 @@ from struct import calcsize, pack, unpack
 from typing import Any
 
 cryptutils: Any = None
+PROJECT_20854_PARAM_SIZE = 0x800000
 
 try:
     from edlclient.Library.cryptutils import cryptutils
@@ -395,6 +396,9 @@ class paramtools:
         self.mode = mode
         self.serial = serial
         self.project = str(project).upper() if project is not None else None
+        if (mode == 1 or self.project == "20854") and serial is not None:
+            if not 0 <= serial <= 0xFFFFFFFF:
+                raise ValueError(f"Serial number is outside unsigned 32-bit range: {serial}")
         self.aes_iv = unhexlify("562E17996D093D28DDB3BA695A2E6F58")
         self.static_aes_key = unhexlify("3030304F6E65506C7573383138303030")
         self.aes_key = self.static_aes_key
@@ -418,6 +422,12 @@ class paramtools:
             raise ValueError(f"Project 20854 uses an unsupported PARAM crypto version: {cv}")
         return self.aes_key
 
+    def validate_param_image(self, data):
+        if self.project == "20854" and len(data) != PROJECT_20854_PARAM_SIZE:
+            raise ValueError(
+                f"Project 20854 PARAM image must be {PROJECT_20854_PARAM_SIZE:#x} bytes, "
+                f"got {len(data):#x}")
+
     def getparam(self, offset, sidindex):
         if sidindex & 0x1FF in self.paramitems:
             siditems = self.paramitems[sidindex & 0x1FF]
@@ -437,6 +447,10 @@ class paramtools:
         updatecounter, recoverycounter = unpack("<II", data[0x10:0x18])
         if magic != 0xA0AD646A:
             return None, None, None, None, None
+        if self.project == "20854" and hv != 1:
+            raise ValueError(f"Project 20854 uses an unsupported PARAM header version: {hv}")
+        if self.project == "20854" and cv not in (1, 2):
+            raise ValueError(f"Project 20854 uses an unsupported PARAM crypto version: {cv}")
 
         aes = cryptutils().aes()
         hash = cryptutils().hash()
@@ -449,6 +463,8 @@ class paramtools:
                 f"Generated hash doesn't match encrypted hash:\n{hexlify(genenchash).decode('utf-8')}\n{hexlify(enchash).decode('utf-8')}")
             return None, None, None, None, None
         decdata = aes.aes_cbc(self.key_for_record(cv), self.aes_iv, encdata)
+        if self.project == "20854" and decdata[0x10:0x18] != bytes(8):
+            raise ValueError("Project 20854 PARAM decrypted marker is not zero")
         dechash = decdata[:16]
         itemdata = decdata[-0xB80:]
         gendechash = hash.md5(itemdata)
@@ -515,6 +531,7 @@ class paramtools:
             print()
 
     def parse_encrypted_fields(self, rdata):
+        self.validate_param_image(rdata)
         for sid in range(0x12C, 0x13D, 4):
             self.parse_encrypted(rdata, sid)
         for sid in range(0x32C, 0x33D, 4):
@@ -597,6 +614,7 @@ class paramtools:
         return length
 
     def setparamvalue(self, data, sid, offset, value):
+        self.validate_param_image(data)
         encoded = _encoded_param_value(value)
         if sid > 0x100:
             rdata = data[sid * 0x400:(sid * 0x400) + 0x1000]
@@ -630,6 +648,7 @@ class paramtools:
 
     def verify_encrypted_pair(self, data, sid):
         """Validate an encrypted primary/backup pair before or after editing it."""
+        self.validate_param_image(data)
         if sid not in range(0x12C, 0x13D, 4):
             raise ValueError(f"SID {sid:#x} is not an encrypted primary PARAM record")
         backup_sid = sid + 0x200
