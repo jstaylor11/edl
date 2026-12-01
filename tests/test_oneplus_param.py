@@ -1,0 +1,573 @@
+import tempfile
+import unittest
+import hashlib
+import json
+from pathlib import Path
+from struct import pack
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from edlclient.Library.Modules import oneplus_param as op
+from edlclient.Library.Modules.init import modules
+from edlclient.Library.Modules.oneplus import oneplus as OnePlusModule
+
+
+class ParamWriteTests(unittest.TestCase):
+    def test_failed_decryption_does_not_mutate_input(self):
+        tool = op.paramtools(0, 0)
+        data = bytearray(0x50000)
+        before = bytes(data)
+        with patch.object(tool, "decryptsid_metadata", return_value=(None,) * 5):
+            with patch.object(tool, "encryptsid") as encrypt:
+                with self.assertRaisesRegex(ValueError, "SID 0x13c"):
+                    tool.setparamvalue(data, 0x13C, 0x80, 1)
+                encrypt.assert_not_called()
+        self.assertEqual(bytes(data), before)
+
+    def test_valid_encrypted_record_still_updates(self):
+        tool = op.paramtools(0, 0)
+        base = 0x12C * 0x400
+        data = bytearray(base + 0x1000)
+        data[base:] = tool.encryptsid(bytes(0xB80), 1, 1, 0)
+        before = bytes(data)
+        result = tool.setparamvalue(data, 0x12C, 0x80, 7)
+        item, hv, cv, counter = tool.decryptsid(result[base:])
+        self.assertIsNotNone(item)
+        self.assertEqual(item[:4], b"\x07\x00\x00\x00")
+        self.assertEqual(item[4:], bytes(0xB80 - 4))
+        self.assertEqual((hv, cv, counter), (1, 1, 2))
+        self.assertEqual(result[:base], before[:base])
+        self.assertEqual(len(result), len(before))
+        self.assertEqual(bytes(data), before)
+
+    def test_cli_failure_preserves_output_state(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                with tempfile.TemporaryDirectory() as folder:
+                    source = Path(folder) / "param.bin"
+                    source.write_bytes(bytes(0x50000))
+                    output = Path(str(source) + ".patched")
+                    if existing:
+                        output.write_bytes(b"keep this file")
+                    args = [
+                        "oneplus_param.py",
+                        "setparam",
+                        str(source),
+                        "0x13C",
+                        "0x80",
+                        "1",
+                    ]
+                    with patch("sys.argv", args):
+                        with patch.object(op.paramtools, "decryptsid_metadata", return_value=(None,) * 5):
+                            with self.assertRaises(ValueError):
+                                op.main()
+                    self.assertEqual(source.read_bytes(), bytes(0x50000))
+                    if existing:
+                        self.assertEqual(output.read_bytes(), b"keep this file")
+                    else:
+                        self.assertFalse(output.exists())
+
+    def test_string_options_are_normalized(self):
+        tool = op.paramtools("1", "0x0489991e")
+        self.assertEqual(tool.mode, 1)
+        self.assertEqual(tool.serial, 0x0489991E)
+        self.assertNotEqual(tool.aes_key, unhex_static_key())
+
+    def test_mode_one_requires_serial(self):
+        with self.assertRaisesRegex(ValueError, "requires a serial number"):
+            op.paramtools("1", None)
+
+    def test_project_20854_selects_keys_by_record_version(self):
+        serial = 0x0489991E
+        tool = op.paramtools(0, serial, project="20854")
+        expected_cv2 = hashlib.sha256(
+            f"a9264fbf8a{serial:08x}6b4487ea".encode("ascii")
+        ).digest()[:16]
+
+        self.assertEqual(tool.key_for_record(1), unhex_static_key())
+        self.assertEqual(tool.key_for_record(2), expected_cv2)
+
+    def test_project_20854_cv2_round_trip_uses_the_record_key(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        item = bytearray(0xB80)
+        item[:12] = b"cv2 fixture\x00"
+        record = tool.encryptsid(item, 1, 2, 3)
+
+        decoded, hv, cv, counter = tool.decryptsid(record)
+
+        self.assertEqual(decoded, item)
+        self.assertEqual((hv, cv, counter), (1, 2, 4))
+
+    def test_project_20854_rejects_unknown_record_version(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        with self.assertRaisesRegex(ValueError, "unsupported PARAM crypto version"):
+            tool.key_for_record(3)
+
+    def test_encrypted_parser_visits_primary_and_backup_records(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        with patch.object(tool, "parse_encrypted") as parse:
+            tool.parse_encrypted_fields(bytes(0x100000))
+
+        self.assertEqual(
+            [call.args[1] for call in parse.call_args_list],
+            [
+                0x12C,
+                0x130,
+                0x134,
+                0x138,
+                0x13C,
+                0x32C,
+                0x330,
+                0x334,
+                0x338,
+                0x33C,
+            ],
+        )
+
+    def test_full_width_counters_and_reserved_header_are_preserved(self):
+        tool = op.paramtools(0, 0)
+        base = 0x12C * 0x400
+        data = bytearray(base + 0x1000)
+        template = bytearray(0x1000)
+        template[0x20:0x30] = bytes(range(0x10))
+        record = tool.encryptsid(
+            bytes(0xB80), 1, 1, 0x12345678, 0x89ABCDEF, template=template)
+        data[base:] = record
+
+        result = tool.setparamvalue(data, 0x12C, 0x80, 7)
+        item, hv, cv, update, recovery = tool.decryptsid_metadata(result[base:])
+
+        self.assertEqual(item[:4], pack("<I", 7))
+        self.assertEqual((hv, cv), (1, 1))
+        self.assertEqual(update, 0x1234567A)
+        self.assertEqual(recovery, 0x89ABCDEF)
+        self.assertEqual(result[base + 0x20:base + 0x30], bytes(range(0x10)))
+
+    def test_update_counter_overflow_is_rejected_without_mutation(self):
+        tool = op.paramtools(0, 0)
+        base = 0x12C * 0x400
+        data = bytearray(base + 0x1000)
+        record = bytearray(tool.encryptsid(bytes(0xB80), 1, 1, 0))
+        record[0x10:0x14] = pack("<I", 0xFFFFFFFF)
+        data[base:] = record
+        before = bytes(data)
+
+        with self.assertRaisesRegex(ValueError, "cannot be advanced"):
+            tool.setparamvalue(data, 0x12C, 0x80, 7)
+
+        self.assertEqual(bytes(data), before)
+
+    def test_pair_edit_updates_identical_primary_and_backup_records(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        data = bytearray((backup_sid * 0x400) + 0x1000)
+        record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        data[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
+        data[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
+        before = bytes(data)
+
+        result = tool.setparamvalue_pair(data, primary_sid, 0x80, 3)
+        info = tool.verify_encrypted_pair(result, primary_sid)
+        primary = result[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000]
+        item, _, _, update, recovery = tool.decryptsid_metadata(primary)
+
+        self.assertEqual(item[:4], pack("<I", 3))
+        self.assertEqual((update, recovery), (3, 15))
+        self.assertEqual(info["backup_sid"], backup_sid)
+        self.assertEqual(bytes(data), before)
+        self.assertEqual(result[:primary_sid * 0x400], before[:primary_sid * 0x400])
+
+    def test_pair_edit_refuses_divergent_records(self):
+        tool = op.paramtools(0, 0)
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        data = bytearray((backup_sid * 0x400) + 0x1000)
+        primary = tool.encryptsid(bytes(0xB80), 1, 1, 2, 15)
+        backup = tool.encryptsid(bytes(0xB80), 1, 1, 3, 15)
+        data[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = primary
+        data[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = backup
+        before = bytes(data)
+
+        with self.assertRaisesRegex(ValueError, "not byte-identical"):
+            tool.setparamvalue_pair(data, primary_sid, 0x80, 3)
+
+        self.assertEqual(bytes(data), before)
+
+    def test_project_20854_enable_ops_updates_the_pair_only(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        data = bytearray((backup_sid * 0x400) + 0x1000)
+        record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        primary_start = primary_sid * 0x400
+        backup_start = backup_sid * 0x400
+        data[primary_start:primary_start + 0x1000] = record
+        data[backup_start:backup_start + 0x1000] = record
+        before = bytes(data)
+
+        result = tool.enable_ops(data, True)
+
+        self.assertEqual(result[:primary_start], before[:primary_start])
+        self.assertEqual(
+            result[primary_start + 0x1000:backup_start],
+            before[primary_start + 0x1000:backup_start],
+        )
+        self.assertEqual(result[backup_start + 0x1000:], before[backup_start + 0x1000:])
+        self.assertEqual(
+            result[primary_start:primary_start + 0x1000],
+            result[backup_start:backup_start + 0x1000],
+        )
+
+    def test_setparampair_cli_writes_a_verified_pair(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        data = bytearray((backup_sid * 0x400) + 0x1000)
+        record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        data[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
+        data[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "param.bin"
+            source.write_bytes(data)
+            args = [
+                "oneplus_param.py",
+                "setparampair",
+                str(source),
+                "0x12C",
+                "0x80",
+                "3",
+                "--serial=0x0489991E",
+                "--project=20854",
+            ]
+            with patch("sys.argv", args):
+                op.main()
+
+            patched = Path(str(source) + ".patched").read_bytes()
+            info = tool.verify_encrypted_pair(patched, primary_sid)
+
+            self.assertEqual(source.read_bytes(), data)
+            self.assertEqual(info["update_counter"], 3)
+            self.assertEqual(info["recovery_counter"], 15)
+
+    def test_pair_edit_rejects_a_semantic_noop(self):
+        tool = op.paramtools(0, 0)
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        data = bytearray((backup_sid * 0x400) + 0x1000)
+        item = bytearray(0xB80)
+        item[:4] = pack("<I", 3)
+        record = tool.encryptsid(item, 1, 1, 1, 15)
+        data[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
+        data[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
+
+        with self.assertRaisesRegex(ValueError, "already contains"):
+            tool.setparamvalue_pair(data, primary_sid, 0x80, 3)
+
+    def test_encrypted_field_bounds_are_enforced(self):
+        tool = op.paramtools(0, 0)
+        base = 0x12C * 0x400
+        data = bytearray(base + 0x1000)
+        data[base:] = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        before = bytes(data)
+
+        for offset in (0x7F, 0xBFE):
+            with self.subTest(offset=offset):
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    tool.setparamvalue(data, 0x12C, offset, 3)
+                self.assertEqual(bytes(data), before)
+
+    def test_paired_edit_manifest_verifies_exact_scope_and_metadata(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        original = bytearray((backup_sid * 0x400) + 0x1000)
+        record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        original[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
+        original[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
+        original = bytes(original)
+        patched = tool.setparamvalue_pair(original, primary_sid, 0x80, 3)
+
+        manifest = tool.verify_paired_edit(original, patched, primary_sid, 0x80, 3)
+
+        self.assertEqual(manifest["format"], "oneplus-param-paired-edit-v1")
+        self.assertEqual(manifest["original"]["sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(manifest["patched"]["sha256"], hashlib.sha256(patched).hexdigest())
+        self.assertEqual(manifest["source_record"]["update_counter"], 2)
+        self.assertEqual(manifest["patched_record"]["update_counter"], 3)
+        self.assertEqual(manifest["patched_record"]["recovery_counter"], 15)
+        self.assertTrue(all(manifest["checks"].values()))
+        self.assertGreater(manifest["changed_byte_count"], 0)
+        self.assertGreater(len(manifest["changed_ranges"]), 0)
+
+    def test_paired_edit_verifier_rejects_out_of_scope_change(self):
+        tool = op.paramtools(0, 0)
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        original = bytearray((backup_sid * 0x400) + 0x1000)
+        record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        original[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
+        original[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
+        original = bytes(original)
+        patched = tool.setparamvalue_pair(original, primary_sid, 0x80, 3)
+        tampered = bytearray(patched)
+        tampered[0] ^= 1
+
+        with self.assertRaisesRegex(ValueError, "outside the selected record pair"):
+            tool.verify_paired_edit(original, tampered, primary_sid, 0x80, 3)
+
+    def test_paired_edit_verifier_rejects_reserved_header_change(self):
+        tool = op.paramtools(0, 0)
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        original = bytearray((backup_sid * 0x400) + 0x1000)
+        record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        original[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
+        original[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
+        original = bytes(original)
+        tampered = bytearray(tool.setparamvalue_pair(original, primary_sid, 0x80, 3))
+        tampered[primary_sid * 0x400 + 0x20] = 1
+        tampered[backup_sid * 0x400 + 0x20] = 1
+
+        with self.assertRaisesRegex(ValueError, "reserved header metadata"):
+            tool.verify_paired_edit(original, tampered, primary_sid, 0x80, 3)
+
+    def test_verifyparampair_cli_writes_manifest(self):
+        tool = op.paramtools(0, 0x0489991E, project="20854")
+        primary_sid = 0x12C
+        backup_sid = primary_sid + 0x200
+        original = bytearray((backup_sid * 0x400) + 0x1000)
+        record = tool.encryptsid(bytes(0xB80), 1, 1, 1, 15)
+        original[primary_sid * 0x400:(primary_sid * 0x400) + 0x1000] = record
+        original[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000] = record
+        original = bytes(original)
+        patched = tool.setparamvalue_pair(original, primary_sid, 0x80, 3)
+
+        with tempfile.TemporaryDirectory() as folder:
+            original_path = Path(folder) / "original.bin"
+            patched_path = Path(folder) / "patched.bin"
+            original_path.write_bytes(original)
+            patched_path.write_bytes(patched)
+            args = [
+                "oneplus_param.py",
+                "verifyparampair",
+                str(original_path),
+                str(patched_path),
+                "0x12C",
+                "0x80",
+                "3",
+                "--serial=0x0489991E",
+                "--project=20854",
+            ]
+            with patch("sys.argv", args):
+                op.main()
+
+            manifest_path = Path(str(patched_path) + ".manifest.json")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(manifest["format"], "oneplus-param-paired-edit-v1")
+            self.assertTrue(all(manifest["checks"].values()))
+
+    def test_atomic_output_failure_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "param.bin.patched"
+            output.write_bytes(b"existing output")
+
+            with patch.object(op.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    op._write_atomic(output, b"replacement")
+
+            self.assertEqual(output.read_bytes(), b"existing output")
+            self.assertEqual(list(Path(folder).glob("*.tmp")), [])
+
+
+class IntegratedOpsTests(unittest.TestCase):
+    def make_module(self, param_data):
+        firehose = Mock()
+        firehose.detect_partition.return_value = (
+            True,
+            0,
+            SimpleNamespace(sector=20, sectors=32),
+        )
+        firehose.cmd_read_buffer.return_value = SimpleNamespace(data=param_data)
+        instance = modules(
+            fh=firehose,
+            serial=0x0489991E,
+            supported_functions=[],
+            loglevel=20,
+            devicemodel="20854",
+            args=None,
+        )
+        return instance, firehose
+
+    def test_validation_failure_stops_before_programming(self):
+        original = bytes(0x100000)
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.side_effect = ValueError("record failed validation")
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        firehose.cmd_program_buffer.assert_not_called()
+        oneplus.run.assert_not_called()
+
+    def test_unchanged_data_is_not_written(self):
+        original = bytes(0x100000)
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = original
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        firehose.cmd_program_buffer.assert_not_called()
+        oneplus.run.assert_not_called()
+
+    def make_candidate(self):
+        original = bytes(0x100000)
+        patched = bytearray(original)
+        patched[0x4B000] = 1
+        return original, bytes(patched)
+
+    def test_candidate_verification_failure_stops_before_write_preparation(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.verify_ops_edit.side_effect = ValueError("unexpected PARAM change")
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        oneplus.run.assert_not_called()
+        firehose.cmd_program_buffer.assert_not_called()
+
+    def test_failed_program_does_not_claim_success_or_attempt_readback(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = False
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        self.assertEqual(firehose.cmd_read_buffer.call_count, 1)
+
+    def test_empty_readback_fails_after_reported_write_success(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(data=b""),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        self.assertEqual(firehose.cmd_read_buffer.call_count, 2)
+
+    def test_malformed_readback_fails_without_an_attribute_error(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        self.assertEqual(firehose.cmd_read_buffer.call_count, 2)
+
+    def test_mismatched_readback_fails_after_reported_write_success(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        mismatch = bytearray(patched)
+        mismatch[-1] = 1
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(data=bytes(mismatch)),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        self.assertEqual(oneplus.verify_ops_edit.call_count, 1)
+
+    def test_semantically_invalid_readback_fails_after_exact_match(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(data=patched),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        oneplus.verify_ops_edit.side_effect = [
+            {},
+            ValueError("readback metadata failed validation"),
+        ]
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(instance.run("ops", "enable"))
+        self.assertEqual(oneplus.verify_ops_edit.call_count, 2)
+
+    def test_success_requires_exact_and_semantically_valid_readback(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(data=patched),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
+        instance.__dict__["ops"] = oneplus
+
+        self.assertTrue(instance.run("ops", "enable"))
+        self.assertEqual(oneplus.verify_ops_edit.call_count, 2)
+        firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
+        self.assertEqual(firehose.cmd_read_buffer.call_count, 2)
+
+
+class OnePlusOpsVerificationTests(unittest.TestCase):
+    def test_project_20854_delegates_expected_enable_and_disable_values(self):
+        for enable, value in ((True, 0x3), (False, 0x0)):
+            with self.subTest(enable=enable):
+                wrapper = object.__new__(OnePlusModule)
+                wrapper.ops_parm = Mock(project="20854")
+                wrapper.ops_parm.verify_paired_edit.return_value = {"verified": True}
+
+                result = wrapper.verify_ops_edit(b"original", b"patched", enable)
+
+                self.assertEqual(result, {"verified": True})
+                wrapper.ops_parm.verify_paired_edit.assert_called_once_with(
+                    b"original", b"patched", 0x12C, 0x80, value)
+
+    def test_other_projects_preserve_legacy_verification_behavior(self):
+        wrapper = object.__new__(OnePlusModule)
+        wrapper.ops_parm = Mock(project="20851")
+
+        self.assertIsNone(wrapper.verify_ops_edit(b"original", b"patched", True))
+        wrapper.ops_parm.verify_paired_edit.assert_not_called()
+
+
+def unhex_static_key():
+    return bytes.fromhex("3030304F6E65506C7573383138303030")
+
+
+if __name__ == "__main__":
+    unittest.main()

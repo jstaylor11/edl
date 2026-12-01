@@ -7,14 +7,18 @@
 # GPLv3 and has to be open sourced under GPLv3 as well. !!!!!
 """
 Usage:
-    oneplus_param.py param <filename> [--mode=mode] [--serial=serial]
-    oneplus_param.py ops <filename> [--mode=mode] [--serial=serial]
+    oneplus_param.py param <filename> [--mode=mode] [--serial=serial] [--project=project]
+    oneplus_param.py ops <filename> [--mode=mode] [--serial=serial] [--project=project]
     oneplus_param.py gencode <imei>
-    oneplus_param.py setparam <filename> <sid> <offset> <value> [--mode=mode] [--serial=serial]
+    oneplus_param.py setparam <filename> <sid> <offset> <value> [--mode=mode] [--serial=serial] [--project=project]
+    oneplus_param.py setparampair <filename> <sid> <offset> <value> [--mode=mode] [--serial=serial] [--project=project]
+    oneplus_param.py verifyparampair <original> <patched> <sid> <offset> <value> [--mode=mode] [--serial=serial] [--project=project]
 """
 import hashlib
+import json
 import os
 import sys
+import tempfile
 import zlib
 from binascii import hexlify, unhexlify
 from contextlib import suppress
@@ -43,6 +47,66 @@ def _open_or_exit(path: str, mode: str = "rb"):
     except OSError as err:
         print(f"Failed to open {path}: {err}")
         sys.exit(1)
+
+
+def _option_int(value, name):
+    """Normalize integer options supplied by either Python callers or docopt."""
+    if value is None or isinstance(value, int):
+        return value
+    try:
+        return int(value, 0)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"Invalid {name}: {value!r}") from err
+
+
+def _write_atomic(path, data):
+    """Replace an output only after its complete contents reach a temporary file."""
+    destination = os.path.abspath(path)
+    directory = os.path.dirname(destination)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="wb", dir=directory, prefix=os.path.basename(destination) + ".",
+                suffix=".tmp", delete=False) as output:
+            temporary = output.name
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+    except Exception:
+        if temporary is not None:
+            with suppress(OSError):
+                os.remove(temporary)
+        raise
+
+
+def _encoded_param_value(value):
+    if isinstance(value, int):
+        if not 0 <= value <= 0xFFFFFFFF:
+            raise ValueError(f"Integer PARAM value is outside unsigned 32-bit range: {value}")
+        return pack("<I", value)
+    if isinstance(value, (bytes, bytearray)):
+        if not value:
+            raise ValueError("PARAM value cannot be empty")
+        return bytes(value)
+    raise TypeError(f"Unsupported PARAM value type: {type(value).__name__}")
+
+
+def _changed_ranges(original, patched):
+    """Return compact half-open ranges for all changed bytes."""
+    if len(original) != len(patched):
+        raise ValueError("PARAM image sizes differ")
+    ranges = []
+    start = None
+    for position, (before, after) in enumerate(zip(original, patched)):
+        if before != after and start is None:
+            start = position
+        elif before == after and start is not None:
+            ranges.append({"start": start, "end": position, "length": position - start})
+            start = None
+    if start is not None:
+        ranges.append({"start": start, "end": len(original), "length": len(original) - start})
+    return ranges
 
 
 class sid(Enum):
@@ -325,13 +389,34 @@ class paramtools:
         }
     }
 
-    def __init__(self, mode, serial):
+    def __init__(self, mode, serial, project=None):
+        mode = _option_int(mode, "mode")
+        serial = _option_int(serial, "serial")
+        self.mode = mode
+        self.serial = serial
+        self.project = str(project).upper() if project is not None else None
         self.aes_iv = unhexlify("562E17996D093D28DDB3BA695A2E6F58")
-        self.aes_key = unhexlify("3030304F6E65506C7573383138303030")
+        self.static_aes_key = unhexlify("3030304F6E65506C7573383138303030")
+        self.aes_key = self.static_aes_key
         if mode == 1:
+            if serial is None:
+                raise ValueError("Mode 1 requires a serial number")
             derivedkey = bytes.fromhex("a9264fbf8a" + ("%08x" % serial) + "6b4487ea")[:0x1A]
             derivedkey = hashlib.sha256(derivedkey).digest()[:16]
             self.aes_key = derivedkey
+
+    def key_for_record(self, cv):
+        """Return the key selected for this record without changing legacy devices."""
+        if self.project == "20854":
+            if cv == 1:
+                return self.static_aes_key
+            if cv == 2:
+                if self.serial is None:
+                    raise ValueError("Project 20854 cv=2 records require a serial number")
+                material = f"a9264fbf8a{self.serial:08x}6b4487ea".encode("ascii")
+                return hashlib.sha256(material).digest()[:16]
+            raise ValueError(f"Project 20854 uses an unsupported PARAM crypto version: {cv}")
+        return self.aes_key
 
     def getparam(self, offset, sidindex):
         if sidindex & 0x1FF in self.paramitems:
@@ -341,13 +426,20 @@ class paramtools:
         return None
 
     def decryptsid(self, data):
-        aes = cryptutils().aes()
-        hash = cryptutils().hash()
+        itemdata, hv, cv, updatecounter, _ = self.decryptsid_metadata(data)
+        return itemdata, hv, cv, updatecounter
+
+    def decryptsid_metadata(self, data):
+        if len(data) < 0x1000:
+            return None, None, None, None, None
         header = data[:4 + 1 + 1]
         magic, hv, cv = unpack("<IBB", header)
-        updatecounter = data[0x10]
+        updatecounter, recoverycounter = unpack("<II", data[0x10:0x18])
         if magic != 0xA0AD646A:
-            return None, None, None, None
+            return None, None, None, None, None
+
+        aes = cryptutils().aes()
+        hash = cryptutils().hash()
 
         enchash = data[0x80:0x90]
         encdata = data[0x400:0x400 + 0xC00]
@@ -355,30 +447,41 @@ class paramtools:
         if genenchash != enchash:
             print(
                 f"Generated hash doesn't match encrypted hash:\n{hexlify(genenchash).decode('utf-8')}\n{hexlify(enchash).decode('utf-8')}")
-            return None, None, None, None
-        decdata = aes.aes_cbc(self.aes_key, self.aes_iv, encdata)
+            return None, None, None, None, None
+        decdata = aes.aes_cbc(self.key_for_record(cv), self.aes_iv, encdata)
         dechash = decdata[:16]
         itemdata = decdata[-0xB80:]
         gendechash = hash.md5(itemdata)
         if gendechash != dechash:
             print(
                 f"Generated hash doesn't match decrypted hash:\n{hexlify(gendechash).decode('utf-8')}\n{hexlify(dechash).decode('utf-8')}")
-            return None, None, None, None
-        return itemdata, hv, cv, updatecounter
+            return None, None, None, None, None
+        return itemdata, hv, cv, updatecounter, recoverycounter
 
-    def encryptsid(self, itemdata, hv, cv, updatecounter):
+    def encryptsid(self, itemdata, hv, cv, updatecounter, recoverycounter=0, template=None):
         aes = cryptutils().aes()
         hash = cryptutils().hash()
         magic = 0xA0AD646A
-        siddata = bytearray(b"\x00" * 0x1000)
+        if len(itemdata) != 0xB80:
+            raise ValueError(f"Encrypted PARAM item data must be 0xb80 bytes, got {len(itemdata):#x}")
+        if not 0 <= updatecounter < 0xFFFFFFFF:
+            raise ValueError(f"Encrypted PARAM update counter cannot be advanced: {updatecounter:#x}")
+        if not 0 <= recoverycounter <= 0xFFFFFFFF:
+            raise ValueError(f"Invalid encrypted PARAM recovery counter: {recoverycounter:#x}")
+        if template is None:
+            siddata = bytearray(b"\x00" * 0x1000)
+        else:
+            if len(template) != 0x1000:
+                raise ValueError(f"Encrypted PARAM template must be 0x1000 bytes, got {len(template):#x}")
+            siddata = bytearray(template)
         siddata[:4 + 1 + 1] = pack("<IBB", magic, hv, cv)
-        siddata[0x10] = updatecounter + 1
+        siddata[0x10:0x18] = pack("<II", updatecounter + 1, recoverycounter)
 
         header = bytearray(b"\00" * 0x80)
         gendechash = hash.md5(itemdata)
         header[0:16] = gendechash
         decdata = header + itemdata
-        encdata = aes.aes_cbc(self.aes_key, self.aes_iv, decdata, False)
+        encdata = aes.aes_cbc(self.key_for_record(cv), self.aes_iv, decdata, False)
         genenchash = hash.md5(encdata)
 
         siddata[0x80:0x90] = genenchash
@@ -387,11 +490,12 @@ class paramtools:
 
     def parse_encrypted(self, rdata, sid):
         data = rdata[(sid * 0x400):(sid * 0x400) + 0x1000]
-        itemdata, hv, cv, updatecounter = self.decryptsid(data)
+        itemdata, hv, cv, updatecounter, recoverycounter = self.decryptsid_metadata(data)
         if itemdata is not None:
             itemdata = bytearray(itemdata)
             print(f"Offset {hex(sid * 0x400)}: hv {hv:#04x}, cv {cv:#04x}, "
-                  f"increase_enc_update_counter {updatecounter:#04x}.")
+                  f"increase_enc_update_counter {updatecounter:#010x}, "
+                  f"enc_recovery_counter {recoverycounter:#010x}.")
             i = 0
             while i < len(itemdata):
                 offset = i + 0x80
@@ -411,13 +515,10 @@ class paramtools:
             print()
 
     def parse_encrypted_fields(self, rdata):
-        for sid in range(0x12c, 0x139):
+        for sid in range(0x12C, 0x13D, 4):
             self.parse_encrypted(rdata, sid)
-        # Backup
-        """
-        for sid in range(0x32c, 0x339):
+        for sid in range(0x32C, 0x33D, 4):
             self.parse_encrypted(rdata, sid)
-        """
 
     def parse_decrypted_fields(self, rdata):
         for pos in range(0x0, 0x40000, 0x400):
@@ -496,21 +597,22 @@ class paramtools:
         return length
 
     def setparamvalue(self, data, sid, offset, value):
+        encoded = _encoded_param_value(value)
         if sid > 0x100:
             rdata = data[sid * 0x400:(sid * 0x400) + 0x1000]
-            itemdata, hv, cv, updatecounter = self.decryptsid(rdata)
-            if itemdata is not None:
-                itemdata = bytearray(itemdata)
-                if isinstance(value, int):
-                    itemdata[offset - 0x80:(offset + 4) - 0x80] = pack("<I", value)
-                elif isinstance(value, bytearray):
-                    itemdata[offset - 0x80:(offset + len(value)) - 0x80] = value
-                # itemdata[0x84-0x80:(0x84+4)-0x80]=pack("<I",0xB7) #devkmsg_enable
-                mdata = self.encryptsid(itemdata, hv, cv, updatecounter)
-            else:
-                mdata = None
-            if mdata is None:
-                return data
+            itemdata, hv, cv, updatecounter, recoverycounter = self.decryptsid_metadata(rdata)
+            if itemdata is None:
+                raise ValueError(f"Cannot modify SID {sid:#x}: decryption or integrity validation failed")
+            itemdata = bytearray(itemdata)
+            start = offset - 0x80
+            end = start + len(encoded)
+            if start < 0 or end > len(itemdata):
+                raise ValueError(
+                    f"Encrypted SID {sid:#x} field {offset:#x}+{len(encoded):#x} is out of range")
+            itemdata[start:end] = encoded
+            # itemdata[0x84-0x80:(0x84+4)-0x80]=pack("<I",0xB7) #devkmsg_enable
+            mdata = self.encryptsid(
+                itemdata, hv, cv, updatecounter, recoverycounter, template=rdata)
             data = bytearray(data)
             data[sid * 0x400:(sid * 0x400) + 0x1000] = mdata
             # data[(sid+0x200) * 0x400:((sid+0x200) * 0x400) + 0x1000] = mdata
@@ -518,12 +620,146 @@ class paramtools:
             rdata = data[sid * 0x400:(sid * 0x400) + 0x1000]
             data = bytearray(data)
             rdata = bytearray(rdata)
-            if isinstance(value, int):
-                rdata[offset:offset + 4] = pack("<I", value)
-            elif isinstance(value, bytearray):
-                rdata[offset:(offset + len(value))] = value
+            end = offset + len(encoded)
+            if offset < 0 or end > len(rdata):
+                raise ValueError(
+                    f"SID {sid:#x} field {offset:#x}+{len(encoded):#x} is out of range")
+            rdata[offset:end] = encoded
             data[sid * 0x400:(sid * 0x400) + 0x1000] = rdata
         return data
+
+    def verify_encrypted_pair(self, data, sid):
+        """Validate an encrypted primary/backup pair before or after editing it."""
+        if sid not in range(0x12C, 0x13D, 4):
+            raise ValueError(f"SID {sid:#x} is not an encrypted primary PARAM record")
+        backup_sid = sid + 0x200
+        primary = bytes(data[sid * 0x400:(sid * 0x400) + 0x1000])
+        backup = bytes(data[backup_sid * 0x400:(backup_sid * 0x400) + 0x1000])
+        if len(primary) != 0x1000 or len(backup) != 0x1000:
+            raise ValueError(f"SID {sid:#x} pair is outside the supplied PARAM image")
+        primary_info = self.decryptsid_metadata(primary)
+        backup_info = self.decryptsid_metadata(backup)
+        if primary_info[0] is None:
+            raise ValueError(f"Primary SID {sid:#x} failed decryption or integrity validation")
+        if backup_info[0] is None:
+            raise ValueError(f"Backup SID {backup_sid:#x} failed decryption or integrity validation")
+        if primary != backup:
+            raise ValueError(f"Encrypted PARAM pair {sid:#x}/{backup_sid:#x} is not byte-identical")
+        _, hv, cv, updatecounter, recoverycounter = primary_info
+        return {
+            "primary_sid": sid,
+            "backup_sid": backup_sid,
+            "hv": hv,
+            "cv": cv,
+            "update_counter": updatecounter,
+            "recovery_counter": recoverycounter,
+        }
+
+    def setparamvalue_pair(self, data, sid, offset, value):
+        """Edit identical encrypted primary/backup records as one offline operation."""
+        self.verify_encrypted_pair(data, sid)
+        encoded = _encoded_param_value(value)
+        primary = data[sid * 0x400:(sid * 0x400) + 0x1000]
+        itemdata = self.decryptsid_metadata(primary)[0]
+        start = offset - 0x80
+        end = start + len(encoded)
+        if start < 0 or end > len(itemdata):
+            raise ValueError(
+                f"Encrypted SID {sid:#x} field {offset:#x}+{len(encoded):#x} is out of range")
+        if itemdata[start:end] == encoded:
+            raise ValueError(
+                f"Encrypted PARAM pair {sid:#x}/{sid + 0x200:#x} already contains the requested value")
+        patched = self.setparamvalue(data, sid, offset, value)
+        patched = self.setparamvalue(patched, sid + 0x200, offset, value)
+        self.verify_encrypted_pair(patched, sid)
+        return patched
+
+    def verify_paired_edit(self, original, patched, sid, offset, value):
+        """Verify one exact semantic field edit and return its complete diff manifest."""
+        if len(original) != len(patched):
+            raise ValueError("Original and patched PARAM image sizes differ")
+        source = self.verify_encrypted_pair(original, sid)
+        result = self.verify_encrypted_pair(patched, sid)
+        encoded = _encoded_param_value(value)
+        start = offset - 0x80
+        end = start + len(encoded)
+
+        primary_start = sid * 0x400
+        backup_start = (sid + 0x200) * 0x400
+        allowed = (
+            (primary_start, primary_start + 0x1000),
+            (backup_start, backup_start + 0x1000),
+        )
+        changed = [
+            position for position, (before, after) in enumerate(zip(original, patched))
+            if before != after
+        ]
+        if not changed:
+            raise ValueError("Patched PARAM image is unchanged")
+        if any(not any(begin <= position < finish for begin, finish in allowed)
+               for position in changed):
+            raise ValueError("Patched PARAM image changes bytes outside the selected record pair")
+
+        source_record = original[primary_start:primary_start + 0x1000]
+        result_record = patched[primary_start:primary_start + 0x1000]
+        source_item, source_hv, source_cv, source_update, source_recovery = \
+            self.decryptsid_metadata(source_record)
+        result_item, result_hv, result_cv, result_update, result_recovery = \
+            self.decryptsid_metadata(result_record)
+        if start < 0 or end > len(source_item):
+            raise ValueError(
+                f"Encrypted SID {sid:#x} field {offset:#x}+{len(encoded):#x} is out of range")
+        if source_item[start:end] == encoded:
+            raise ValueError("Original PARAM image already contains the requested value")
+        if result_item[start:end] != encoded:
+            raise ValueError("Patched PARAM field does not contain the requested value")
+        if source_item[:start] != result_item[:start] or source_item[end:] != result_item[end:]:
+            raise ValueError("Patched PARAM record changes plaintext outside the requested field")
+        if (source_hv, source_cv) != (result_hv, result_cv):
+            raise ValueError("Patched PARAM record changes its header or crypto version")
+        if result_update != source_update + 1:
+            raise ValueError(
+                f"Patched PARAM update counter is {result_update}, expected {source_update + 1}")
+        if result_recovery != source_recovery:
+            raise ValueError("Patched PARAM record changes the recovery counter")
+        stable_header_ranges = ((0, 0x10), (0x14, 0x80), (0x90, 0x400))
+        if any(source_record[begin:finish] != result_record[begin:finish]
+               for begin, finish in stable_header_ranges):
+            raise ValueError("Patched PARAM record changes reserved header metadata")
+
+        return {
+            "format": "oneplus-param-paired-edit-v1",
+            "original": {
+                "size": len(original),
+                "sha256": hashlib.sha256(original).hexdigest(),
+            },
+            "patched": {
+                "size": len(patched),
+                "sha256": hashlib.sha256(patched).hexdigest(),
+            },
+            "edit": {
+                "primary_sid": sid,
+                "backup_sid": sid + 0x200,
+                "offset": offset,
+                "length": len(encoded),
+                "value_hex": encoded.hex(),
+            },
+            "source_record": source,
+            "patched_record": result,
+            "changed_byte_count": len(changed),
+            "changed_ranges": _changed_ranges(original, patched),
+            "checks": {
+                "image_sizes_match": True,
+                "input_pair_identical": True,
+                "output_pair_identical": True,
+                "changes_confined_to_pair": True,
+                "plaintext_change_confined_to_field": True,
+                "header_and_crypto_versions_preserved": True,
+                "update_counter_advanced_once": True,
+                "recovery_counter_preserved": True,
+                "reserved_header_metadata_preserved": True,
+            },
+        }
 
     def gencode(self, inparray):
         res = []
@@ -544,6 +780,8 @@ class paramtools:
             value = 0x3
         else:
             value = 0x0
+        if self.project == "20854":
+            return self.setparamvalue_pair(data, sid, offset, value)
         return self.setparamvalue(data, sid, offset, value)
 
 
@@ -953,7 +1191,8 @@ def main():
         filename = args["<filename>"]
         mode = args["--mode"]
         serial = args["--serial"]
-        param = paramtools(mode, serial)
+        project = args["--project"]
+        param = paramtools(mode, serial, project)
         with _open_or_exit(filename) as rf:
             data = rf.read()
             param.parse_decrypted_fields(data)
@@ -965,26 +1204,52 @@ def main():
         filename = args["<filename>"]
         mode = args["--mode"]
         serial = args["--serial"]
-        param = paramtools(mode, serial)
+        project = args["--project"]
+        param = paramtools(mode, serial, project)
         with _open_or_exit(filename) as rf:
             data = rf.read()
-            with _open_or_exit(filename + ".patched", "wb") as wf:
+            if param.project == "20854":
+                data = param.enable_ops(data, True)
+            else:
                 with suppress(IndexError, KeyError, ValueError):
                     data = param.setparamvalue(data, 0x12C, 0x80, 0x3)  # >= Oneplus 5
                 data = param.setparamvalue(data, 0xC, 0x1A4, 0x1)  # < Oneplus 5
-                wf.write(data)
-    elif args["setparam"]:
+            _write_atomic(filename + ".patched", data)
+    elif args["setparam"] or args["setparampair"]:
         filename = args["<filename>"]
         sid = int(args["<sid>"], 16)
         offset = int(args["<offset>"], 16)
         value = int(args["<value>"], 16)
         mode = args["--mode"]
         serial = args["--serial"]
-        param = paramtools(mode, serial)
+        project = args["--project"]
+        param = paramtools(mode, serial, project)
         with _open_or_exit(filename) as rf:
             data = rf.read()
-            with _open_or_exit(filename + ".patched", "wb") as wf:
-                wf.write(param.setparamvalue(data, sid, offset, value))
+            if args["setparampair"]:
+                patched = param.setparamvalue_pair(data, sid, offset, value)
+            else:
+                patched = param.setparamvalue(data, sid, offset, value)
+            _write_atomic(filename + ".patched", patched)
+    elif args["verifyparampair"]:
+        original_filename = args["<original>"]
+        patched_filename = args["<patched>"]
+        sid = int(args["<sid>"], 16)
+        offset = int(args["<offset>"], 16)
+        value = int(args["<value>"], 16)
+        mode = args["--mode"]
+        serial = args["--serial"]
+        project = args["--project"]
+        param = paramtools(mode, serial, project)
+        with _open_or_exit(original_filename) as original_file:
+            original = original_file.read()
+        with _open_or_exit(patched_filename) as patched_file:
+            patched = patched_file.read()
+        manifest = param.verify_paired_edit(original, patched, sid, offset, value)
+        manifest_path = patched_filename + ".manifest.json"
+        payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        _write_atomic(manifest_path, payload)
+        print(f"Verified paired PARAM edit; manifest written to {manifest_path}")
     elif args["gencode"]:
         imei = args["<imei>"]
         mode = 0

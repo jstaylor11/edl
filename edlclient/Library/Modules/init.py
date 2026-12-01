@@ -141,15 +141,44 @@ class modules(metaclass=LogBase):
                     if paramdata.data == b"":
                         self.error("Error on reading param partition.")
                         return False
-                    wdata = self.ops.enable_ops(paramdata.data, enable, self.devicemodel, self.serial)
+                    try:
+                        wdata = self.ops.enable_ops(paramdata.data, enable, self.devicemodel, self.serial)
+                    except ValueError as err:
+                        self.error(f"PARAM validation failed: {err}")
+                        return False
                     if wdata is not None:
-                        self.ops.run()
-                        if self.fh.cmd_program_buffer(lun, rpartition.sector, wdata, False):
-                            self.info("Successfully set mode")
-                            return True
-                        else:
+                        if bytes(wdata) == bytes(paramdata.data):
+                            self.error("PARAM data is unchanged; refusing to write it back")
+                            return False
+                        try:
+                            self.ops.verify_ops_edit(paramdata.data, wdata, enable)
+                        except ValueError as err:
+                            self.error(f"PARAM candidate verification failed: {err}")
+                            return False
+                        if not self.ops.run():
+                            self.error("OnePlus write preparation failed")
+                            return False
+                        if not self.fh.cmd_program_buffer(lun, rpartition.sector, wdata, False):
                             self.error("Error on writing param partition")
                             return False
+                        readback = self.fh.cmd_read_buffer(
+                            lun, rpartition.sector, rpartition.sectors, False)
+                        readback_data = getattr(readback, "data", b"")
+                        if readback_data == b"":
+                            self.error("PARAM write reported success, but readback failed")
+                            return False
+                        if bytes(readback_data) != bytes(wdata):
+                            self.error(
+                                "PARAM write reported success, but exact readback verification failed")
+                            return False
+                        try:
+                            self.ops.verify_ops_edit(paramdata.data, readback_data, enable)
+                        except ValueError as err:
+                            self.error(
+                                f"PARAM write reported success, but readback validation failed: {err}")
+                            return False
+                        self.info("Successfully set and verified mode")
+                        return True
                     else:
                         self.error("No param info generated, did you provide the devicemodel ?")
                         return False

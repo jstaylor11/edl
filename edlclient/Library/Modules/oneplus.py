@@ -167,7 +167,7 @@ class oneplus(metaclass=LogBase):
         try:
             if projid in deviceconfig:
                 mode = deviceconfig[projid]["param_mode"]
-                self.ops_parm = paramtools(mode=mode, serial=serial)
+                self.ops_parm = paramtools(mode=mode, serial=serial, project=projid)
             else:
                 self.ops_parm = paramtools(mode=0, serial=serial)
         except ImportError as e:
@@ -243,6 +243,13 @@ class oneplus(metaclass=LogBase):
         if self.ops_parm is not None:
             return self.ops_parm.enable_ops(data, enable)
         return None
+
+    def verify_ops_edit(self, original, patched, enable):
+        if self.ops_parm is None or self.ops_parm.project != "20854":
+            return None
+        value = 0x3 if enable else 0x0
+        return self.ops_parm.verify_paired_edit(
+            original, patched, 0x12C, 0x80, value)
 
     def addpatch(self):
         if self.supported_functions and ("setprojmodel" in self.supported_functions or
