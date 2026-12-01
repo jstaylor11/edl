@@ -6,8 +6,12 @@
 # !!!!! If you use this code in commercial products, your product is automatically
 # GPLv3 and has to be open sourced under GPLv3 as well. !!!!!
 
+import hashlib
+import json
 import logging
+import os
 from functools import cached_property
+from pathlib import Path
 from typing import Any
 
 from edlclient.Library.utils import LogBase
@@ -37,6 +41,94 @@ try:
     from edlclient.Library.Modules.nothing import nothing
 except ImportError as e:
     pass
+
+
+def _transaction_paths(backup_path):
+    backup = Path(backup_path)
+    if not backup.is_absolute():
+        raise ValueError("LE2117 PARAM backup path must be absolute")
+    if not backup.parent.is_dir():
+        raise ValueError(f"LE2117 PARAM backup directory does not exist: {backup.parent}")
+    candidate = backup.with_name(backup.stem + ".candidate" + backup.suffix)
+    manifest = backup.with_name(backup.stem + ".transaction.json")
+    return backup, candidate, manifest
+
+
+def _write_exclusive_verified(path, data):
+    target = Path(path)
+    payload = bytes(data)
+    created = False
+    try:
+        with target.open("xb") as output:
+            created = True
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        if target.read_bytes() != payload:
+            raise OSError(f"Verification failed after writing {target}")
+    except Exception:
+        if created:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        raise
+    return {
+        "name": target.name,
+        "size": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def _persist_param_transaction(backup_path, original, candidate, verification,
+                               project, serial, enable):
+    backup, candidate_path, manifest_path = _transaction_paths(backup_path)
+    targets = (backup, candidate_path, manifest_path)
+    existing = [str(path) for path in targets if path.exists()]
+    if existing:
+        raise FileExistsError("Refusing to overwrite PARAM transaction artifact: " + existing[0])
+
+    original = bytes(original)
+    candidate = bytes(candidate)
+    original_file = {
+        "name": backup.name,
+        "size": len(original),
+        "sha256": hashlib.sha256(original).hexdigest(),
+    }
+    candidate_file = {
+        "name": candidate_path.name,
+        "size": len(candidate),
+        "sha256": hashlib.sha256(candidate).hexdigest(),
+    }
+    transaction = {
+        "format": "oneplus-param-transaction-v1",
+        "operation": "enable" if enable else "disable",
+        "project": str(project),
+        "sahara_serial_hex": f"0x{serial:08x}",
+        "files": {
+            "baseline": original_file,
+            "candidate": candidate_file,
+        },
+        "verification": verification,
+    }
+    manifest_data = (json.dumps(transaction, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    created = []
+    try:
+        _write_exclusive_verified(backup, original)
+        created.append(backup)
+        _write_exclusive_verified(candidate_path, candidate)
+        created.append(candidate_path)
+        _write_exclusive_verified(manifest_path, manifest_data)
+        created.append(manifest_path)
+    except Exception:
+        for path in reversed(created):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
+    return transaction
 
 
 class modules(metaclass=LogBase):
@@ -106,7 +198,7 @@ class modules(metaclass=LogBase):
         options = {}
         for i in range(len(args)):
             if "=" in args[i]:
-                option = args[i].split("=")
+                option = args[i].split("=", 1)
                 if len(option) > 1:
                     options[option[0]] = option[1]
             else:
@@ -133,6 +225,10 @@ class modules(metaclass=LogBase):
                 else:
                     self.error("Unknown mode given. Available are: enable, disable.")
                     return False
+                backup_path = options.get("backup")
+                if self.devicemodel == "20854" and not backup_path:
+                    self.error("Project 20854 requires backup=<absolute path> before a PARAM write")
+                    return False
                 res = self.fh.detect_partition(self.args, partition)
                 if res[0]:
                     lun = res[1]
@@ -151,10 +247,21 @@ class modules(metaclass=LogBase):
                             self.error("PARAM data is unchanged; refusing to write it back")
                             return False
                         try:
-                            self.ops.verify_ops_edit(paramdata.data, wdata, enable)
+                            verification = self.ops.verify_ops_edit(paramdata.data, wdata, enable)
                         except ValueError as err:
                             self.error(f"PARAM candidate verification failed: {err}")
                             return False
+                        if self.devicemodel == "20854":
+                            if verification is None:
+                                self.error("PARAM candidate verifier is unavailable for project 20854")
+                                return False
+                            try:
+                                _persist_param_transaction(
+                                    backup_path, paramdata.data, wdata, verification,
+                                    self.devicemodel, self.serial, enable)
+                            except (OSError, TypeError, ValueError) as err:
+                                self.error(f"PARAM transaction artifacts were not saved: {err}")
+                                return False
                         if not self.ops.run():
                             self.error("OnePlus write preparation failed")
                             return False

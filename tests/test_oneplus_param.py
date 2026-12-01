@@ -8,7 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from edlclient.Library.Modules import oneplus_param as op
-from edlclient.Library.Modules.init import modules
+from edlclient.Library.Modules.init import (
+    _persist_param_transaction,
+    _write_exclusive_verified,
+    modules,
+)
 from edlclient.Library.Modules.oneplus import oneplus as OnePlusModule
 
 
@@ -444,6 +448,33 @@ class IntegratedOpsTests(unittest.TestCase):
         )
         return instance, firehose
 
+    def run_ops(self, instance, backup_path=None):
+        if backup_path is None:
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            backup_path = Path(folder.name) / "param-before.bin"
+        return instance.run("ops", f"enable,backup={backup_path}")
+
+    def test_project_20854_requires_an_explicit_backup_path(self):
+        original = bytes(0x100000)
+        instance, firehose = self.make_module(original)
+        instance.__dict__["ops"] = Mock()
+
+        self.assertFalse(instance.run("ops", "enable"))
+        firehose.detect_partition.assert_not_called()
+
+    def test_relative_backup_path_stops_before_write_preparation(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
+        instance.__dict__["ops"] = oneplus
+
+        self.assertFalse(self.run_ops(instance, Path("relative-param.bin")))
+        oneplus.run.assert_not_called()
+        firehose.cmd_program_buffer.assert_not_called()
+
     def test_validation_failure_stops_before_programming(self):
         original = bytes(0x100000)
         instance, firehose = self.make_module(original)
@@ -451,7 +482,7 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus.enable_ops.side_effect = ValueError("record failed validation")
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
         firehose.cmd_program_buffer.assert_not_called()
         oneplus.run.assert_not_called()
 
@@ -462,7 +493,7 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus.enable_ops.return_value = original
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
         firehose.cmd_program_buffer.assert_not_called()
         oneplus.run.assert_not_called()
 
@@ -480,7 +511,23 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus.verify_ops_edit.side_effect = ValueError("unexpected PARAM change")
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
+        oneplus.run.assert_not_called()
+        firehose.cmd_program_buffer.assert_not_called()
+
+    def test_artifact_failure_stops_before_write_preparation(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
+        instance.__dict__["ops"] = oneplus
+
+        with patch(
+                "edlclient.Library.Modules.init._persist_param_transaction",
+                side_effect=OSError("backup write failed")):
+            self.assertFalse(self.run_ops(instance))
+
         oneplus.run.assert_not_called()
         firehose.cmd_program_buffer.assert_not_called()
 
@@ -491,9 +538,10 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus = Mock()
         oneplus.enable_ops.return_value = patched
         oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
         self.assertEqual(firehose.cmd_read_buffer.call_count, 1)
 
     def test_empty_readback_fails_after_reported_write_success(self):
@@ -507,9 +555,10 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus = Mock()
         oneplus.enable_ops.return_value = patched
         oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
         self.assertEqual(firehose.cmd_read_buffer.call_count, 2)
 
     def test_malformed_readback_fails_without_an_attribute_error(self):
@@ -523,9 +572,10 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus = Mock()
         oneplus.enable_ops.return_value = patched
         oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
         self.assertEqual(firehose.cmd_read_buffer.call_count, 2)
 
     def test_mismatched_readback_fails_after_reported_write_success(self):
@@ -541,9 +591,10 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus = Mock()
         oneplus.enable_ops.return_value = patched
         oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
         self.assertEqual(oneplus.verify_ops_edit.call_count, 1)
 
     def test_semantically_invalid_readback_fails_after_exact_match(self):
@@ -563,7 +614,7 @@ class IntegratedOpsTests(unittest.TestCase):
         ]
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(instance.run("ops", "enable"))
+        self.assertFalse(self.run_ops(instance))
         self.assertEqual(oneplus.verify_ops_edit.call_count, 2)
 
     def test_success_requires_exact_and_semantically_valid_readback(self):
@@ -580,10 +631,111 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
         instance.__dict__["ops"] = oneplus
 
-        self.assertTrue(instance.run("ops", "enable"))
+        self.assertTrue(self.run_ops(instance))
         self.assertEqual(oneplus.verify_ops_edit.call_count, 2)
         firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
         self.assertEqual(firehose.cmd_read_buffer.call_count, 2)
+
+
+class ParamTransactionArtifactTests(unittest.TestCase):
+    def test_failed_byte_verification_removes_the_new_artifact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "param-before.bin"
+
+            with patch.object(Path, "read_bytes", return_value=b"corrupt reread"):
+                with self.assertRaisesRegex(OSError, "Verification failed"):
+                    _write_exclusive_verified(target, b"baseline PARAM bytes")
+
+            self.assertFalse(target.exists())
+
+    def test_transaction_bundle_is_exclusive_and_byte_verified(self):
+        original = b"baseline PARAM bytes"
+        candidate = b"candidate PARAM bytes"
+        verification = {"format": "test-verification", "checks": {"verified": True}}
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            transaction = _persist_param_transaction(
+                backup, original, candidate, verification, "20854", 0x0489991E, True)
+            candidate_path = Path(folder) / "param-before.candidate.bin"
+            manifest_path = Path(folder) / "param-before.transaction.json"
+            saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(candidate_path.read_bytes(), candidate)
+            self.assertEqual(saved_manifest, transaction)
+            self.assertEqual(transaction["operation"], "enable")
+            self.assertEqual(transaction["project"], "20854")
+            self.assertEqual(transaction["sahara_serial_hex"], "0x0489991e")
+            self.assertEqual(
+                transaction["files"]["baseline"]["sha256"],
+                hashlib.sha256(original).hexdigest(),
+            )
+            self.assertEqual(
+                transaction["files"]["candidate"]["sha256"],
+                hashlib.sha256(candidate).hexdigest(),
+            )
+
+    def test_transaction_manifest_is_deterministic(self):
+        manifests = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as folder:
+                backup = Path(folder) / "param-before.bin"
+                _persist_param_transaction(
+                    backup,
+                    b"original",
+                    b"candidate",
+                    {"checks": {"verified": True}},
+                    "20854",
+                    0x0489991E,
+                    True,
+                )
+                manifests.append(
+                    (Path(folder) / "param-before.transaction.json").read_bytes()
+                )
+
+        self.assertEqual(manifests[0], manifests[1])
+
+    def test_existing_transaction_artifact_is_never_overwritten(self):
+        names = (
+            "param-before.bin",
+            "param-before.candidate.bin",
+            "param-before.transaction.json",
+        )
+        for existing_name in names:
+            with self.subTest(existing_name=existing_name):
+                with tempfile.TemporaryDirectory() as folder:
+                    existing = Path(folder) / existing_name
+                    existing.write_bytes(b"preserve this artifact")
+                    backup = Path(folder) / "param-before.bin"
+
+                    with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
+                        _persist_param_transaction(
+                            backup, b"original", b"candidate", {},
+                            "20854", 0x0489991E, True)
+
+                    self.assertEqual(existing.read_bytes(), b"preserve this artifact")
+                    self.assertEqual([path.name for path in Path(folder).iterdir()], [existing_name])
+
+    def test_partial_transaction_bundle_is_removed_after_write_failure(self):
+        real_write = _write_exclusive_verified
+
+        def fail_candidate(path, data):
+            if ".candidate" in Path(path).name:
+                raise OSError("candidate write failed")
+            return real_write(path, data)
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            with patch(
+                    "edlclient.Library.Modules.init._write_exclusive_verified",
+                    side_effect=fail_candidate):
+                with self.assertRaisesRegex(OSError, "candidate write failed"):
+                    _persist_param_transaction(
+                        backup, b"original", b"candidate", {},
+                        "20854", 0x0489991E, True)
+
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
 
 class OnePlusOpsVerificationTests(unittest.TestCase):
