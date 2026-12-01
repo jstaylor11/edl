@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from edlclient.Library.Modules import oneplus_param as op
 from edlclient.Library.Modules.init import (
     _persist_param_transaction,
+    _validate_param_transaction,
     _write_exclusive_verified,
     modules,
 )
@@ -448,12 +449,17 @@ class IntegratedOpsTests(unittest.TestCase):
         )
         return instance, firehose
 
-    def run_ops(self, instance, backup_path=None):
+    def run_ops(self, instance, backup_path=None, prepare_only=False):
         if backup_path is None:
             folder = tempfile.TemporaryDirectory()
             self.addCleanup(folder.cleanup)
             backup_path = Path(folder.name) / "param-before.bin"
-        return instance.run("ops", f"enable,backup={backup_path}")
+        options = f"enable,backup={backup_path}"
+        if prepare_only:
+            return instance.run("ops", options)
+        options += f",confirm={'0' * 64}"
+        with patch("edlclient.Library.Modules.init._validate_param_transaction"):
+            return instance.run("ops", options)
 
     def test_project_20854_requires_an_explicit_backup_path(self):
         original = bytes(0x100000)
@@ -471,7 +477,9 @@ class IntegratedOpsTests(unittest.TestCase):
         oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
         instance.__dict__["ops"] = oneplus
 
-        self.assertFalse(self.run_ops(instance, Path("relative-param.bin")))
+        self.assertFalse(
+            self.run_ops(instance, Path("relative-param.bin"), prepare_only=True)
+        )
         oneplus.run.assert_not_called()
         firehose.cmd_program_buffer.assert_not_called()
 
@@ -526,7 +534,30 @@ class IntegratedOpsTests(unittest.TestCase):
         with patch(
                 "edlclient.Library.Modules.init._persist_param_transaction",
                 side_effect=OSError("backup write failed")):
-            self.assertFalse(self.run_ops(instance))
+            self.assertFalse(self.run_ops(instance, prepare_only=True))
+
+        oneplus.run.assert_not_called()
+        firehose.cmd_program_buffer.assert_not_called()
+
+    def test_first_invocation_prepares_transaction_without_programming(self):
+        original, patched = self.make_candidate()
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.verify_ops_edit.return_value = {"checks": {"verified": True}}
+        instance.__dict__["ops"] = oneplus
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+
+            self.assertTrue(self.run_ops(instance, backup, prepare_only=True))
+
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(
+                (Path(folder) / "param-before.candidate.bin").read_bytes(),
+                patched,
+            )
+            self.assertTrue((Path(folder) / "param-before.transaction.json").is_file())
 
         oneplus.run.assert_not_called()
         firehose.cmd_program_buffer.assert_not_called()
@@ -636,8 +667,94 @@ class IntegratedOpsTests(unittest.TestCase):
         firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
         self.assertEqual(firehose.cmd_read_buffer.call_count, 2)
 
+    def test_exact_prepared_transaction_allows_confirmed_programming(self):
+        original, patched = self.make_candidate()
+        verification = {"checks": {"verified": True}}
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(data=patched),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = verification
+        instance.__dict__["ops"] = oneplus
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            transaction = _persist_param_transaction(
+                backup,
+                original,
+                patched,
+                verification,
+                "20854",
+                0x0489991E,
+                True,
+            )
+            confirmation = transaction["files"]["candidate"]["sha256"]
+
+            self.assertTrue(
+                instance.run(
+                    "ops",
+                    f"enable,backup={backup},confirm={confirmation}",
+                )
+            )
+
+        oneplus.run.assert_called_once_with()
+        firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
+
+    def test_wrong_confirmation_stops_before_write_preparation(self):
+        original, patched = self.make_candidate()
+        verification = {"checks": {"verified": True}}
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.verify_ops_edit.return_value = verification
+        instance.__dict__["ops"] = oneplus
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            transaction = _persist_param_transaction(
+                backup,
+                original,
+                patched,
+                verification,
+                "20854",
+                0x0489991E,
+                True,
+            )
+            confirmation = transaction["files"]["baseline"]["sha256"]
+
+            self.assertFalse(
+                instance.run(
+                    "ops",
+                    f"enable,backup={backup},confirm={confirmation}",
+                )
+            )
+
+        oneplus.run.assert_not_called()
+        firehose.cmd_program_buffer.assert_not_called()
+
 
 class ParamTransactionArtifactTests(unittest.TestCase):
+    def make_validation_bundle(self, folder):
+        backup = Path(folder) / "param-before.bin"
+        original = b"baseline PARAM bytes"
+        candidate = b"candidate PARAM bytes"
+        verification = {"checks": {"verified": True}}
+        transaction = _persist_param_transaction(
+            backup,
+            original,
+            candidate,
+            verification,
+            "20854",
+            0x0489991E,
+            True,
+        )
+        return backup, original, candidate, verification, transaction
+
     def test_failed_byte_verification_removes_the_new_artifact(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "param-before.bin"
@@ -665,6 +782,7 @@ class ParamTransactionArtifactTests(unittest.TestCase):
             self.assertEqual(candidate_path.read_bytes(), candidate)
             self.assertEqual(saved_manifest, transaction)
             self.assertEqual(transaction["operation"], "enable")
+            self.assertEqual(transaction["stage"], "pre-write")
             self.assertEqual(transaction["project"], "20854")
             self.assertEqual(transaction["sahara_serial_hex"], "0x0489991e")
             self.assertEqual(
@@ -695,6 +813,105 @@ class ParamTransactionArtifactTests(unittest.TestCase):
                 )
 
         self.assertEqual(manifests[0], manifests[1])
+
+    def test_exact_saved_transaction_accepts_its_candidate_hash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            backup, original, candidate, verification, transaction = \
+                self.make_validation_bundle(folder)
+            confirmation = transaction["files"]["candidate"]["sha256"].upper()
+
+            validated = _validate_param_transaction(
+                backup,
+                original,
+                candidate,
+                verification,
+                "20854",
+                0x0489991E,
+                True,
+                confirmation,
+            )
+
+            self.assertEqual(validated, transaction)
+
+    def test_wrong_or_incomplete_candidate_confirmation_is_rejected(self):
+        confirmations = ("0" * 64, "abcd", "not-a-hash")
+        for confirmation in confirmations:
+            with self.subTest(confirmation=confirmation):
+                with tempfile.TemporaryDirectory() as folder:
+                    backup, original, candidate, verification, _ = \
+                        self.make_validation_bundle(folder)
+
+                    with self.assertRaisesRegex(ValueError, "confirmation"):
+                        _validate_param_transaction(
+                            backup,
+                            original,
+                            candidate,
+                            verification,
+                            "20854",
+                            0x0489991E,
+                            True,
+                            confirmation,
+                        )
+
+    def test_changed_live_baseline_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            backup, _, candidate, verification, transaction = \
+                self.make_validation_bundle(folder)
+            confirmation = transaction["files"]["candidate"]["sha256"]
+
+            with self.assertRaisesRegex(ValueError, "saved baseline"):
+                _validate_param_transaction(
+                    backup,
+                    b"different live PARAM bytes",
+                    candidate,
+                    verification,
+                    "20854",
+                    0x0489991E,
+                    True,
+                    confirmation,
+                )
+
+    def test_tampered_candidate_or_manifest_is_rejected(self):
+        for artifact_name in (
+                "param-before.candidate.bin",
+                "param-before.transaction.json"):
+            with self.subTest(artifact_name=artifact_name):
+                with tempfile.TemporaryDirectory() as folder:
+                    backup, original, candidate, verification, transaction = \
+                        self.make_validation_bundle(folder)
+                    (Path(folder) / artifact_name).write_bytes(b"tampered")
+                    confirmation = transaction["files"]["candidate"]["sha256"]
+
+                    with self.assertRaisesRegex(ValueError, "candidate|manifest"):
+                        _validate_param_transaction(
+                            backup,
+                            original,
+                            candidate,
+                            verification,
+                            "20854",
+                            0x0489991E,
+                            True,
+                            confirmation,
+                        )
+
+    def test_missing_transaction_artifact_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            backup, original, candidate, verification, transaction = \
+                self.make_validation_bundle(folder)
+            (Path(folder) / "param-before.transaction.json").unlink()
+            confirmation = transaction["files"]["candidate"]["sha256"]
+
+            with self.assertRaisesRegex(FileNotFoundError, "Missing PARAM transaction artifact"):
+                _validate_param_transaction(
+                    backup,
+                    original,
+                    candidate,
+                    verification,
+                    "20854",
+                    0x0489991E,
+                    True,
+                    confirmation,
+                )
 
     def test_existing_transaction_artifact_is_never_overwritten(self):
         names = (

@@ -7,6 +7,7 @@
 # GPLv3 and has to be open sourced under GPLv3 as well. !!!!!
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -80,6 +81,37 @@ def _write_exclusive_verified(path, data):
     }
 
 
+def _build_param_transaction(backup_path, original, candidate, verification,
+                             project, serial, enable):
+    backup, candidate_path, _ = _transaction_paths(backup_path)
+    original = bytes(original)
+    candidate = bytes(candidate)
+    return {
+        "format": "oneplus-param-transaction-v1",
+        "stage": "pre-write",
+        "operation": "enable" if enable else "disable",
+        "project": str(project),
+        "sahara_serial_hex": f"0x{serial:08x}",
+        "files": {
+            "baseline": {
+                "name": backup.name,
+                "size": len(original),
+                "sha256": hashlib.sha256(original).hexdigest(),
+            },
+            "candidate": {
+                "name": candidate_path.name,
+                "size": len(candidate),
+                "sha256": hashlib.sha256(candidate).hexdigest(),
+            },
+        },
+        "verification": verification,
+    }
+
+
+def _serialize_param_transaction(transaction):
+    return (json.dumps(transaction, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def _persist_param_transaction(backup_path, original, candidate, verification,
                                project, serial, enable):
     backup, candidate_path, manifest_path = _transaction_paths(backup_path)
@@ -90,28 +122,9 @@ def _persist_param_transaction(backup_path, original, candidate, verification,
 
     original = bytes(original)
     candidate = bytes(candidate)
-    original_file = {
-        "name": backup.name,
-        "size": len(original),
-        "sha256": hashlib.sha256(original).hexdigest(),
-    }
-    candidate_file = {
-        "name": candidate_path.name,
-        "size": len(candidate),
-        "sha256": hashlib.sha256(candidate).hexdigest(),
-    }
-    transaction = {
-        "format": "oneplus-param-transaction-v1",
-        "operation": "enable" if enable else "disable",
-        "project": str(project),
-        "sahara_serial_hex": f"0x{serial:08x}",
-        "files": {
-            "baseline": original_file,
-            "candidate": candidate_file,
-        },
-        "verification": verification,
-    }
-    manifest_data = (json.dumps(transaction, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    transaction = _build_param_transaction(
+        backup, original, candidate, verification, project, serial, enable)
+    manifest_data = _serialize_param_transaction(transaction)
 
     created = []
     try:
@@ -129,6 +142,35 @@ def _persist_param_transaction(backup_path, original, candidate, verification,
                 pass
         raise
     return transaction
+
+
+def _validate_param_transaction(backup_path, original, candidate, verification,
+                                project, serial, enable, confirmation):
+    backup, candidate_path, manifest_path = _transaction_paths(backup_path)
+    targets = (backup, candidate_path, manifest_path)
+    missing = [str(path) for path in targets if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("Missing PARAM transaction artifact: " + missing[0])
+
+    original = bytes(original)
+    candidate = bytes(candidate)
+    if backup.read_bytes() != original:
+        raise ValueError("Current PARAM data does not match the saved baseline")
+    if candidate_path.read_bytes() != candidate:
+        raise ValueError("Generated PARAM candidate does not match the saved candidate")
+
+    expected = _build_param_transaction(
+        backup, original, candidate, verification, project, serial, enable)
+    if manifest_path.read_bytes() != _serialize_param_transaction(expected):
+        raise ValueError("Saved PARAM transaction manifest is missing, altered, or non-canonical")
+
+    expected_hash = expected["files"]["candidate"]["sha256"]
+    supplied_hash = str(confirmation).strip().lower()
+    if len(supplied_hash) != 64 or any(char not in "0123456789abcdef" for char in supplied_hash):
+        raise ValueError("PARAM confirmation must be the complete candidate SHA-256")
+    if not hmac.compare_digest(supplied_hash, expected_hash):
+        raise ValueError("PARAM confirmation does not match the saved candidate SHA-256")
+    return expected
 
 
 class modules(metaclass=LogBase):
@@ -226,6 +268,7 @@ class modules(metaclass=LogBase):
                     self.error("Unknown mode given. Available are: enable, disable.")
                     return False
                 backup_path = options.get("backup")
+                confirmation = options.get("confirm")
                 if self.devicemodel == "20854" and not backup_path:
                     self.error("Project 20854 requires backup=<absolute path> before a PARAM write")
                     return False
@@ -256,11 +299,24 @@ class modules(metaclass=LogBase):
                                 self.error("PARAM candidate verifier is unavailable for project 20854")
                                 return False
                             try:
-                                _persist_param_transaction(
-                                    backup_path, paramdata.data, wdata, verification,
-                                    self.devicemodel, self.serial, enable)
+                                if confirmation:
+                                    _validate_param_transaction(
+                                        backup_path, paramdata.data, wdata, verification,
+                                        self.devicemodel, self.serial, enable, confirmation)
+                                else:
+                                    transaction = _persist_param_transaction(
+                                        backup_path, paramdata.data, wdata, verification,
+                                        self.devicemodel, self.serial, enable)
+                                    candidate_hash = transaction["files"]["candidate"]["sha256"]
+                                    self.info(
+                                        "PARAM transaction prepared; no device write attempted. "
+                                        f"Review the artifacts, then rerun with confirm={candidate_hash}")
+                                    return True
                             except (OSError, TypeError, ValueError) as err:
-                                self.error(f"PARAM transaction artifacts were not saved: {err}")
+                                if confirmation:
+                                    self.error(f"PARAM transaction confirmation failed: {err}")
+                                else:
+                                    self.error(f"PARAM transaction artifacts were not saved: {err}")
                                 return False
                         if not self.ops.run():
                             self.error("OnePlus write preparation failed")
