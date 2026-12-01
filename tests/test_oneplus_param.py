@@ -9,7 +9,11 @@ from unittest.mock import Mock, patch
 
 from edlclient.Library.Modules import oneplus_param as op
 from edlclient.Library.Modules.init import (
+    _build_param_result,
+    _ensure_param_result_paths_available,
     _persist_param_transaction,
+    _persist_param_result,
+    _result_paths,
     _validate_param_transaction,
     _write_exclusive_verified,
     modules,
@@ -458,7 +462,16 @@ class IntegratedOpsTests(unittest.TestCase):
         if prepare_only:
             return instance.run("ops", options)
         options += f",confirm={'0' * 64}"
-        with patch("edlclient.Library.Modules.init._validate_param_transaction"):
+        transaction = {
+            "format": "oneplus-param-transaction-v2",
+            "operation": "enable",
+            "project": "20854",
+            "sahara_serial_hex": "0x0489991e",
+        }
+        with patch(
+                "edlclient.Library.Modules.init._validate_param_transaction",
+                return_value=transaction), patch(
+                "edlclient.Library.Modules.init._persist_param_result"):
             return instance.run("ops", options)
 
     def test_project_20854_requires_an_explicit_backup_path(self):
@@ -701,6 +714,177 @@ class IntegratedOpsTests(unittest.TestCase):
                     f"enable,backup={backup},confirm={confirmation}",
                 )
             )
+            readback_path, result_path = _result_paths(backup)
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(readback_path.read_bytes(), patched)
+            self.assertEqual(result["outcome"], "verified")
+            self.assertTrue(result["checks"]["readback_matches_candidate"])
+            self.assertTrue(result["checks"]["semantic_verification_passed"])
+
+        oneplus.run.assert_called_once_with()
+        firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
+
+    def test_existing_result_artifact_stops_before_write_preparation(self):
+        original, patched = self.make_candidate()
+        verification = {"checks": {"verified": True}}
+        instance, firehose = self.make_module(original)
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.verify_ops_edit.return_value = verification
+        instance.__dict__["ops"] = oneplus
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            transaction = _persist_param_transaction(
+                backup,
+                original,
+                patched,
+                verification,
+                "20854",
+                0x0489991E,
+                True,
+            )
+            confirmation = transaction["files"]["candidate"]["sha256"]
+            _, result_path = _result_paths(backup)
+            result_path.write_bytes(b"preserve existing result")
+
+            self.assertFalse(
+                instance.run(
+                    "ops",
+                    f"enable,backup={backup},confirm={confirmation}",
+                )
+            )
+            self.assertEqual(result_path.read_bytes(), b"preserve existing result")
+
+        oneplus.run.assert_not_called()
+        firehose.cmd_program_buffer.assert_not_called()
+
+    def test_mismatched_readback_is_saved_with_failure_receipt(self):
+        original, patched = self.make_candidate()
+        mismatch = bytearray(patched)
+        mismatch[-1] = 1
+        mismatch = bytes(mismatch)
+        verification = {"checks": {"verified": True}}
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(data=mismatch),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = verification
+        instance.__dict__["ops"] = oneplus
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            transaction = _persist_param_transaction(
+                backup,
+                original,
+                patched,
+                verification,
+                "20854",
+                0x0489991E,
+                True,
+            )
+            confirmation = transaction["files"]["candidate"]["sha256"]
+
+            self.assertFalse(
+                instance.run(
+                    "ops",
+                    f"enable,backup={backup},confirm={confirmation}",
+                )
+            )
+            readback_path, result_path = _result_paths(backup)
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(readback_path.read_bytes(), mismatch)
+            self.assertEqual(result["outcome"], "readback-mismatch")
+            self.assertFalse(result["checks"]["readback_matches_candidate"])
+
+        oneplus.run.assert_called_once_with()
+        firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
+
+    def test_program_failure_saves_receipt_without_readback(self):
+        original, patched = self.make_candidate()
+        verification = {"checks": {"verified": True}}
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = False
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        oneplus.verify_ops_edit.return_value = verification
+        instance.__dict__["ops"] = oneplus
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            transaction = _persist_param_transaction(
+                backup,
+                original,
+                patched,
+                verification,
+                "20854",
+                0x0489991E,
+                True,
+            )
+            confirmation = transaction["files"]["candidate"]["sha256"]
+
+            self.assertFalse(
+                instance.run(
+                    "ops",
+                    f"enable,backup={backup},confirm={confirmation}",
+                )
+            )
+            readback_path, result_path = _result_paths(backup)
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertFalse(readback_path.exists())
+            self.assertEqual(result["outcome"], "program-reported-failure")
+            self.assertFalse(result["checks"]["program_reported_success"])
+
+        oneplus.run.assert_called_once_with()
+        firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
+
+    def test_changed_semantic_verification_is_saved_as_failure(self):
+        original, patched = self.make_candidate()
+        verification = {"checks": {"verified": True}}
+        changed_verification = {"checks": {"verified": "changed"}}
+        instance, firehose = self.make_module(original)
+        firehose.cmd_program_buffer.return_value = True
+        firehose.cmd_read_buffer.side_effect = [
+            SimpleNamespace(data=original),
+            SimpleNamespace(data=patched),
+        ]
+        oneplus = Mock()
+        oneplus.enable_ops.return_value = patched
+        oneplus.run.return_value = True
+        oneplus.verify_ops_edit.side_effect = [verification, changed_verification]
+        instance.__dict__["ops"] = oneplus
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "param-before.bin"
+            transaction = _persist_param_transaction(
+                backup,
+                original,
+                patched,
+                verification,
+                "20854",
+                0x0489991E,
+                True,
+            )
+            confirmation = transaction["files"]["candidate"]["sha256"]
+
+            self.assertFalse(
+                instance.run(
+                    "ops",
+                    f"enable,backup={backup},confirm={confirmation}",
+                )
+            )
+            readback_path, result_path = _result_paths(backup)
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(readback_path.read_bytes(), patched)
+            self.assertEqual(result["outcome"], "semantic-verification-mismatch")
+            self.assertFalse(result["checks"]["semantic_verification_passed"])
+            self.assertEqual(result["semantic_verification"], changed_verification)
 
         oneplus.run.assert_called_once_with()
         firehose.cmd_program_buffer.assert_called_once_with(0, 20, patched, False)
@@ -781,6 +965,7 @@ class ParamTransactionArtifactTests(unittest.TestCase):
             self.assertEqual(backup.read_bytes(), original)
             self.assertEqual(candidate_path.read_bytes(), candidate)
             self.assertEqual(saved_manifest, transaction)
+            self.assertEqual(transaction["format"], "oneplus-param-transaction-v2")
             self.assertEqual(transaction["operation"], "enable")
             self.assertEqual(transaction["stage"], "pre-write")
             self.assertEqual(transaction["project"], "20854")
@@ -953,6 +1138,137 @@ class ParamTransactionArtifactTests(unittest.TestCase):
                         "20854", 0x0489991E, True)
 
             self.assertEqual(list(Path(folder).iterdir()), [])
+
+
+class ParamResultArtifactTests(unittest.TestCase):
+    def make_bundle(self, folder):
+        backup = Path(folder) / "param-before.bin"
+        original = b"baseline PARAM bytes"
+        candidate = b"candidate PARAM bytes"
+        verification = {"checks": {"verified": True}}
+        transaction = _persist_param_transaction(
+            backup,
+            original,
+            candidate,
+            verification,
+            "20854",
+            0x0489991E,
+            True,
+        )
+        return backup, candidate, verification, transaction
+
+    def test_verified_readback_and_result_are_saved_exclusively(self):
+        with tempfile.TemporaryDirectory() as folder:
+            backup, candidate, verification, transaction = self.make_bundle(folder)
+
+            result = _persist_param_result(
+                backup,
+                transaction,
+                outcome="verified",
+                program_reported_success=True,
+                readback=candidate,
+                readback_matches_candidate=True,
+                semantic_verification=verification,
+                semantic_verification_passed=True,
+            )
+            readback_path, result_path = _result_paths(backup)
+            saved_result = json.loads(result_path.read_text(encoding="utf-8"))
+            manifest_path = Path(folder) / "param-before.transaction.json"
+
+            self.assertEqual(readback_path.read_bytes(), candidate)
+            self.assertEqual(saved_result, result)
+            self.assertEqual(result["stage"], "post-write")
+            self.assertEqual(result["outcome"], "verified")
+            self.assertEqual(
+                result["transaction_manifest"]["sha256"],
+                hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+            )
+
+    def test_program_failure_receipt_does_not_invent_readback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            backup, _, _, transaction = self.make_bundle(folder)
+
+            result = _persist_param_result(
+                backup,
+                transaction,
+                outcome="program-reported-failure",
+                program_reported_success=False,
+            )
+            readback_path, result_path = _result_paths(backup)
+
+            self.assertFalse(readback_path.exists())
+            self.assertTrue(result_path.is_file())
+            self.assertFalse(result["checks"]["program_reported_success"])
+            self.assertFalse(result["checks"]["readback_available"])
+            self.assertIsNone(result["checks"]["readback_matches_candidate"])
+
+    def test_result_is_deterministic_for_identical_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            backup, candidate, verification, transaction = self.make_bundle(folder)
+            first = _build_param_result(
+                backup,
+                transaction,
+                "verified",
+                True,
+                candidate,
+                True,
+                verification,
+                True,
+            )
+            second = _build_param_result(
+                backup,
+                transaction,
+                "verified",
+                True,
+                candidate,
+                True,
+                verification,
+                True,
+            )
+
+            self.assertEqual(first, second)
+
+    def test_existing_result_artifact_is_never_overwritten(self):
+        for artifact_name in ("param-before.readback.bin", "param-before.result.json"):
+            with self.subTest(artifact_name=artifact_name):
+                with tempfile.TemporaryDirectory() as folder:
+                    backup, _, _, _ = self.make_bundle(folder)
+                    existing = Path(folder) / artifact_name
+                    existing.write_bytes(b"preserve this result artifact")
+
+                    with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
+                        _ensure_param_result_paths_available(backup)
+
+                    self.assertEqual(existing.read_bytes(), b"preserve this result artifact")
+
+    def test_receipt_failure_preserves_verified_readback(self):
+        real_write = _write_exclusive_verified
+
+        def fail_receipt(path, data):
+            if Path(path).name.endswith(".result.json"):
+                raise OSError("result receipt write failed")
+            return real_write(path, data)
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup, candidate, verification, transaction = self.make_bundle(folder)
+            with patch(
+                    "edlclient.Library.Modules.init._write_exclusive_verified",
+                    side_effect=fail_receipt):
+                with self.assertRaisesRegex(OSError, "result receipt write failed"):
+                    _persist_param_result(
+                        backup,
+                        transaction,
+                        outcome="verified",
+                        program_reported_success=True,
+                        readback=candidate,
+                        readback_matches_candidate=True,
+                        semantic_verification=verification,
+                        semantic_verification_passed=True,
+                    )
+
+            readback_path, result_path = _result_paths(backup)
+            self.assertEqual(readback_path.read_bytes(), candidate)
+            self.assertFalse(result_path.exists())
 
 
 class OnePlusOpsVerificationTests(unittest.TestCase):
